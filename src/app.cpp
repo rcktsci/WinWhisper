@@ -1063,6 +1063,7 @@ int RunInject(const CStringW& path)
     Vad vad;
     vad.Configure(cfg);
     vad.SetSampleRate(16000);
+    vad.Reset();
 
     struct Segment {
         std::vector<int16_t> pcm;
@@ -1275,6 +1276,7 @@ int RunSelfTest()
         Vad vad;
         vad.Configure(cfg);
         vad.SetSampleRate(rate);
+        vad.Reset();
 
         std::vector<int16_t> captured;
         vad.SetSegmentSink([&](std::vector<int16_t>&& segment) {
@@ -1319,6 +1321,85 @@ int RunSelfTest()
         emit(L"vad           : %d segment(s), %.2f s of speech (expected 2, ~1.5-2.6 s)",
              static_cast<int>(segments), seconds);
         if (segments != 2 || seconds < 1.5 || seconds > 2.6)
+            ++failures;
+    }
+
+    // --- quiet room, soft phrases, noise blips inside the pauses -------------
+    // Reproduces the two field failures: the floor used to creep up toward soft
+    // speech until only a shout crossed the gate, and a frozen floor let room
+    // blips reset the pause counter forever so a phrase never closed.
+    {
+        const int rate = 16000;
+        VadConfig cfg;
+        cfg.silenceMs = 700;
+        cfg.minSpeechMs = 250;
+        cfg.maxSegmentMs = 20000;
+        cfg.startRatio = 3.0;
+        cfg.stopRatio = 1.6;
+        cfg.absFloorRms = 0.004;
+        cfg.prerollMs = 300;
+
+        const size_t total = static_cast<size_t>(7.0 * rate);
+        std::vector<int16_t> pcm(total, 0);
+        uint32_t noiseState = 12345u;
+        auto noise = [&]() {
+            noiseState = noiseState * 1664525u + 1013904223u;
+            return (static_cast<double>(noiseState >> 8) / 16777216.0 - 0.5) * 0.006928;  // RMS 0.002
+        };
+        for (size_t i = 0; i < total; ++i)
+            pcm[i] = static_cast<int16_t>(std::lround(noise() * 32768.0));
+
+        // 1.3 s pause carries three 20 ms blips at 3x room RMS: the old strict
+        // reset never saw a 700 ms quiet run between them.
+        for (double t : {3.6, 3.95, 4.3}) {
+            const size_t start = static_cast<size_t>(t * rate);
+            uint32_t blipState = 777u + static_cast<uint32_t>(t * 1000.0);
+            for (size_t i = 0; i < 320 && start + i < total; ++i) {
+                blipState = blipState * 1664525u + 1013904223u;
+                const double v = (static_cast<double>(blipState >> 8) / 16777216.0 - 0.5) * 0.02078;  // RMS 0.006
+                pcm[start + i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[start + i]) +
+                                                            static_cast<int>(std::lround(v * 32768.0)))));
+            }
+        }
+        // 3 s of continuous soft speech (RMS 0.010) with no gaps to the room,
+        // then the pause, then a second 1 s phrase. A floor that listens to all
+        // frames (instead of only near-floor ones) climbs to the voice during
+        // the first phrase and swallows everything after it.
+        for (double t0 : {0.3, 4.6}) {
+            const double seconds = t0 < 1.0 ? 3.0 : 1.0;
+            const size_t start = static_cast<size_t>(t0 * rate);
+            const size_t count = static_cast<size_t>(seconds * rate);
+            for (size_t i = 0; i < count && start + i < total; ++i) {
+                const double t = static_cast<double>(i) / rate;
+                const double v = 0.01414 * std::sin(2.0 * 3.14159265358979 * 180.0 * t);  // RMS 0.010
+                pcm[start + i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[start + i]) +
+                                                            static_cast<int>(std::lround(v * 32768.0)))));
+            }
+        }
+
+        Vad vad;
+        vad.Configure(cfg);
+        vad.SetSampleRate(rate);
+        vad.Reset();
+        size_t segments = 0;
+        vad.SetSegmentSink([&](std::vector<int16_t>&& segment) {
+            if (!segment.empty())
+                ++segments;
+        });
+        double maxFloor = 0.0;
+        for (size_t off = 0; off < pcm.size(); off += 320) {
+            const size_t take = std::min<size_t>(320, pcm.size() - off);
+            vad.Process(pcm.data() + off, take);
+            maxFloor = std::max(maxFloor, vad.noiseFloor());
+        }
+        const bool closedByPause = !vad.speaking();
+        vad.Flush();
+        emit(L"vad quiet     : %d segment(s), floor max %.4f, pause closed=%d "
+             L"(expected 2, <= 0.0030, 1)",
+             static_cast<int>(segments), maxFloor, closedByPause ? 1 : 0);
+        if (segments != 2 || maxFloor > 0.0030 || !closedByPause)
             ++failures;
     }
 

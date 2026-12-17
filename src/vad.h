@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <vector>
 
@@ -30,7 +29,7 @@ struct VadConfig {
     // can open a phantom utterance before the user has said anything. During the
     // warm-up the detector only calibrates; the audio still goes into the
     // pre-roll, so a word spoken this early is not lost.
-    double warmupMs = 250.0;
+    double warmupMs = 150.0;
 };
 
 class Vad {
@@ -62,6 +61,7 @@ public:
 
 private:
     void ProcessFrame(const int16_t* samples, size_t count);
+    void UpdateNoiseFloor(double rms, double zcr, bool inSpeech, double startGate);
     void Emit(std::vector<int16_t>&& segment);
     void CloseSegment(size_t keepSamplesFromTail);
     void TrimPreRoll();
@@ -73,8 +73,8 @@ private:
     size_t silenceSamples_ = 11200;
     size_t minSpeechSamples_ = 4000;
     size_t maxSegmentSamples_ = 320000;
-    size_t warmupSamples_ = 4800;        // remaining warm-up, counts down
-    size_t warmupTotal_ = 4800;
+    size_t warmupSamples_ = 2400;        // remaining warm-up, counts down
+    size_t warmupTotal_ = 2400;
 
     SegmentSink sink_;
 
@@ -86,8 +86,10 @@ private:
     size_t silenceRun_ = 0;              // trailing silence
     bool inSpeech_ = false;
 
-    double noiseFloor_ = 0.01;
+    double noiseFloor_ = 0.002;
     float level_ = 0.0f;
     double peakRms_ = 0.0;
     int onsetFrames_ = 0;   // consecutive frames above the gate (onset debounce)
+    int loudRunFrames_ = 0; // current consecutive above-stopGate run inside speech
+    size_t loudRunSamples_ = 0;  // samples in that unconfirmed run
 };

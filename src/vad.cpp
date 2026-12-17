@@ -72,12 +72,45 @@ void Vad::Reset()
     silenceRun_ = 0;
     inSpeech_ = false;
     onsetFrames_ = 0;
+    loudRunFrames_ = 0;
+    loudRunSamples_ = 0;
     warmupSamples_ = warmupTotal_;
-    // Start low and let the tracker climb if the room turns out to be noisy:
-    // guessing high is what silently swallowed the first phrase of a session.
-    noiseFloor_ = cfg_.absFloorRms;
+    // Start at the bottom and let the tracker climb when the room turns out
+    // to be noisy. Starting at absFloorRms put the initial gate twice as high
+    // as the steady-state one in a quiet room, so a soft first phrase could
+    // fail to open at all.
+    noiseFloor_ = cfg_.absFloorRms * 0.5;
     level_ = 0.0f;
     peakRms_ = 0.0;
+}
+
+void Vad::UpdateNoiseFloor(double rms, double zcr, bool inSpeech, double startGate)
+{
+    // Track the room all the time. Down fast towards a quieter frame; creep up
+    // slowly for frames already close to the floor. Louder voiced frames are
+    // speech (or a sound that may open one) and must not raise the floor:
+    // otherwise a quiet speaker who stays below the gate lifts the gate toward
+    // their own voice until only a shout gets through.
+    // Broadband noise (high zero-crossing rate: fan, hiss, street) is not
+    // voice, though, and must raise the floor - otherwise a room that got
+    // noisier leaves stopGate below ambient noise, so pauses never close.
+    // During an utterance only broadband frames quieter than startGate (i.e.
+    // the pause itself) may raise the floor; loud sibilants stay out. The
+    // relative cap keeps a single loud blip from jumping the floor.
+    if (rms < noiseFloor_) {
+        noiseFloor_ = noiseFloor_ * 0.80 + rms * 0.20;
+    } else if (rms < noiseFloor_ * 1.5) {
+        noiseFloor_ = noiseFloor_ * 0.995 + rms * 0.005;
+    } else if (zcr > cfg_.maxZcr && (!inSpeech || rms < startGate)) {
+        const double rate = inSpeech ? 0.10 : 0.02;
+        const double capRate = inSpeech ? 0.10 : 0.05;
+        double step = (rms - noiseFloor_) * rate;
+        const double cap = noiseFloor_ * capRate;
+        if (step > cap)
+            step = cap;
+        noiseFloor_ += step;
+    }
+    noiseFloor_ = std::max(noiseFloor_, cfg_.absFloorRms * 0.5);
 }
 
 void Vad::TrimPreRoll()
@@ -121,6 +154,8 @@ void Vad::CloseSegment(size_t keepFromTail)
     speechSamples_ = 0;
     silenceRun_ = 0;
     inSpeech_ = false;
+    loudRunFrames_ = 0;
+    loudRunSamples_ = 0;
 }
 
 void Vad::Process(const int16_t* samples, size_t count)
@@ -145,44 +180,42 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
     const float k = target > level_ ? 0.55f : 0.12f;
     level_ += (target - level_) * k;
 
-    const double startGate = std::max(noiseFloor_ * cfg_.startRatio, cfg_.absFloorRms);
-    const double stopGate = std::max(noiseFloor_ * cfg_.stopRatio, cfg_.absFloorRms * 0.8);
-
     if (!inSpeech_) {
-        // Track the room: drop fast towards a quieter level, creep up slowly.
-        // A slow, symmetric average is what made the *first* phrase of a session
-        // disappear - the floor started too high and needed seconds of silence to
-        // come down to the real noise level. Creeping up is what keeps a noisy
-        // room from being mistaken for speech.
-        if (rms < noiseFloor_)
-            noiseFloor_ = noiseFloor_ * 0.80 + rms * 0.20;
-        else
-            noiseFloor_ = noiseFloor_ * 0.995 + rms * 0.005;
-        noiseFloor_ = std::max(noiseFloor_, cfg_.absFloorRms * 0.5);
-
         pending_.insert(pending_.end(), samples, samples + count);
         TrimPreRoll();
+        UpdateNoiseFloor(rms, zcr, false, 0.0);
 
         // Right after the stream opens the buffers contain the device's pop.
-        // Calibrate on it, but do not let it open an utterance; it still lands
-        // in the pre-roll, so nothing spoken this early is thrown away.
+        // Do not let it open an utterance and do not let it seed the floor:
+        // the audio still lands in the pre-roll, so nothing spoken this early
+        // is thrown away. Starting speech at once (push-to-talk) must not lift
+        // the floor to the voice level either; the tracker above adapts to
+        // real background on its own.
         if (warmupSamples_ > 0) {
             warmupSamples_ = warmupSamples_ > count ? warmupSamples_ - count : 0;
             onsetFrames_ = 0;
             return;
         }
 
-        // Loud clicks bypass the zero-crossing gate so a fricative-initial word
-        // is not lost to a single unlucky frame. Two frames in a row are needed
-        // so a lone noise spike cannot open an utterance.
+        const double startGate = std::max(noiseFloor_ * cfg_.startRatio, cfg_.absFloorRms);
+
+        // Loud clicks/fricatives bypass the zero-crossing gate so a
+        // fricative-initial word is not lost to a single unlucky frame, but
+        // only up to a little beyond the voiced limit: broadband noise jumps
+        // further (ZCR near 0.5) and must be left to raise the floor instead
+        // of opening a phantom utterance. Two frames in a row are needed so a
+        // lone noise spike cannot open one either.
         const bool aboveGate = rms > startGate;
         const bool voiced = zcr <= cfg_.maxZcr;
-        onsetFrames_ = (aboveGate && (voiced || rms > startGate * 2.5)) ? onsetFrames_ + 1 : 0;
+        const bool loudUnvoiced = zcr <= cfg_.maxZcr * 1.25 && rms > startGate * 2.5;
+        onsetFrames_ = (aboveGate && (voiced || loudUnvoiced)) ? onsetFrames_ + 1 : 0;
         if (onsetFrames_ >= 2) {
             inSpeech_ = true;
             speechSamples_ = 0;
             silenceRun_ = 0;
             onsetFrames_ = 0;
+            loudRunFrames_ = 0;
+            loudRunSamples_ = 0;
             speechStart_ = pending_.size() > prerollSamples_
                               ? pending_.size() - prerollSamples_
                               : 0;
@@ -192,12 +225,35 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
     }
 
     // --- inside an utterance ------------------------------------------------
+    // Voiced frames do not raise the floor, so a voice can never lift its own
+    // gate. Ambient broadband noise in the pause still does, so stopGate keeps
+    // up with the room; blips shorter than kConfirmLoudFrames are ignored.
     pending_.insert(pending_.end(), samples, samples + count);
 
+    const double startGate = std::max(noiseFloor_ * cfg_.startRatio, cfg_.absFloorRms);
+    UpdateNoiseFloor(rms, zcr, true, startGate);
+    const double stopGate = std::max(noiseFloor_ * cfg_.stopRatio, cfg_.absFloorRms * 0.8);
+    constexpr int kConfirmLoudFrames = 3;   // ~60 ms of loud frames means speech resumed
     if (rms > stopGate) {
-        speechSamples_ += count;
-        silenceRun_ = 0;
+        ++loudRunFrames_;
+        loudRunSamples_ += count;
+        if (loudRunFrames_ == kConfirmLoudFrames) {
+            speechSamples_ += loudRunSamples_;
+            loudRunSamples_ = 0;
+            silenceRun_ = 0;
+        } else if (loudRunFrames_ > kConfirmLoudFrames) {
+            speechSamples_ += count;
+            loudRunSamples_ = 0;
+            silenceRun_ = 0;
+        }
+        // A run shorter than kConfirmLoudFrames is a blip: it is not speech
+        // and must not interrupt the pause. It is counted as silence when the
+        // run ends below.
     } else {
+        if (loudRunFrames_ > 0 && loudRunFrames_ < kConfirmLoudFrames)
+            silenceRun_ += loudRunSamples_;
+        loudRunFrames_ = 0;
+        loudRunSamples_ = 0;
         silenceRun_ += count;
     }
 
@@ -222,6 +278,8 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
         speechStart_ = 0;
         speechSamples_ = 0;
         silenceRun_ = 0;
+        loudRunFrames_ = 0;
+        loudRunSamples_ = 0;
     }
 }
 
