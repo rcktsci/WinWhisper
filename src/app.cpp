@@ -1349,14 +1349,29 @@ int RunSelfTest()
         for (size_t i = 0; i < total; ++i)
             pcm[i] = static_cast<int16_t>(std::lround(noise() * 32768.0));
 
-        // 1.3 s pause carries three 20 ms blips at 3x room RMS: the old strict
-        // reset never saw a 700 ms quiet run between them.
+        // 1.3 s pause carries three 20 ms blips at 3x room RMS (the old strict
+        // reset never saw a 700 ms quiet run) plus 0.6 s of loud broadband
+        // "breathing" at speech level. A pause counter driven by RMS alone
+        // took the breath for resumed speech and kept the phrase open until
+        // the 20 s maxSegment cut; only voiced frames may cancel a pause.
         for (double t : {3.6, 3.95, 4.3}) {
             const size_t start = static_cast<size_t>(t * rate);
             uint32_t blipState = 777u + static_cast<uint32_t>(t * 1000.0);
             for (size_t i = 0; i < 320 && start + i < total; ++i) {
                 blipState = blipState * 1664525u + 1013904223u;
                 const double v = (static_cast<double>(blipState >> 8) / 16777216.0 - 0.5) * 0.02078;  // RMS 0.006
+                pcm[start + i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[start + i]) +
+                                                            static_cast<int>(std::lround(v * 32768.0)))));
+            }
+        }
+        {
+            const size_t start = static_cast<size_t>(3.5 * rate);
+            const size_t count = static_cast<size_t>(0.6 * rate);
+            uint32_t breathState = 4242u;
+            for (size_t i = 0; i < count && start + i < total; ++i) {
+                breathState = breathState * 1664525u + 1013904223u;
+                const double v = (static_cast<double>(breathState >> 8) / 16777216.0 - 0.5) * 0.03464;  // RMS 0.010
                 pcm[start + i] = static_cast<int16_t>(
                     std::max(-32768, std::min(32767, static_cast<int>(pcm[start + i]) +
                                                             static_cast<int>(std::lround(v * 32768.0)))));

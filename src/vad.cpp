@@ -233,8 +233,15 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
     const double startGate = std::max(noiseFloor_ * cfg_.startRatio, cfg_.absFloorRms);
     UpdateNoiseFloor(rms, zcr, true, startGate);
     const double stopGate = std::max(noiseFloor_ * cfg_.stopRatio, cfg_.absFloorRms * 0.8);
+    // Continuation has to look like voice, not merely be louder than the
+    // stop gate. Breathing, cotton rustle and other broadband room noise can
+    // easily stay above stopGate for a whole pause while a quiet room holds
+    // the floor at 0.002; counting that as speech kept the utterance open
+    // until the 20 s maxSegment cut. Only voiced frames (or really loud
+    // unvoiced ones) may cancel a pause.
+    const bool speechLike = rms > stopGate && (zcr <= cfg_.maxZcr || rms > startGate * 4.0);
     constexpr int kConfirmLoudFrames = 3;   // ~60 ms of loud frames means speech resumed
-    if (rms > stopGate) {
+    if (speechLike) {
         ++loudRunFrames_;
         loudRunSamples_ += count;
         if (loudRunFrames_ == kConfirmLoudFrames) {
