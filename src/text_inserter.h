@@ -27,6 +27,10 @@ bool Insert(HWND target, const CStringW& text, const InsertOptions& options, CSt
 Delivery InsertVerbose(HWND target, const CStringW& text, const InsertOptions& options,
                        CStringW* error);
 
+// Puts the text on the clipboard (used when a late answer must not be typed
+// into the field the user has already moved on from).
+void CopyToClipboard(const CStringW& text);
+
 // True when `window` is part of the Windows shell (taskbar, Start, desktop) and
 // therefore never a sensible place to type into.
 bool IsShellWindow(HWND window);

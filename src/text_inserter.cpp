@@ -312,4 +312,12 @@ bool Insert(HWND target, const CStringW& text, const InsertOptions& options, CSt
     return InsertVerbose(target, text, options, error) != Delivery::ClipboardOnly;
 }
 
+void CopyToClipboard(const CStringW& text)
+{
+    if (::OpenClipboard(nullptr)) {
+        SetClipboardText(text);
+        ::CloseClipboard();
+    }
+}
+
 }  // namespace textins

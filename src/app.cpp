@@ -29,7 +29,7 @@
 class CHostWindow;
 
 // Defined below, once CHostWindow is complete.
-void StopDictationFromHook(const wchar_t* reason);
+void StopDictationFromHook(const wchar_t* reason, bool sealed);
 void CancelDictationFromHook(const wchar_t* reason);
 
 namespace {
@@ -112,8 +112,10 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
                 return 1;
             }
             // Any other real key means the user went back to typing: stop, but
-            // let the keystroke through - they are using it.
-            StopDictationFromHook(L"клавиатура");
+            // let the keystroke through - they are using it. Nothing recognised
+            // afterwards is typed anywhere: they already moved on (sent the
+            // message, edited, clicked into another field).
+            StopDictationFromHook(L"клавиатура", true);
         }
     }
     return ::CallNextHookEx(nullptr, code, wParam, lParam);
@@ -133,7 +135,7 @@ public:
     }
     bool CreateAndInit();
     void StartDictation();
-    void StopDictation(const wchar_t* reason);
+    void StopDictation(const wchar_t* reason, bool sealed = false);
     void CancelDictation(const wchar_t* reason);
 
     bool IsDictating() const { return active_; }
@@ -178,6 +180,10 @@ private:
     bool iconAdded_ = false;
     bool hotkeyActive_ = false;
     bool active_ = false;
+    // Set when the user pressed a key (any key) to stop dictation. Answers that
+    // arrive after that belong to text the user already moved on from and go
+    // to the clipboard instead of being typed into whatever is focused now.
+    bool sealed_ = false;
     int errorTicks_ = 0;
     ULONGLONG startedTick_ = 0;
     ULONGLONG aliveTick_ = 0;
@@ -343,10 +349,10 @@ void CHostWindow::ArmHook(bool armed)
     }
 }
 
-void StopDictationFromHook(const wchar_t* reason)
+void StopDictationFromHook(const wchar_t* reason, bool sealed)
 {
     if (g_host != nullptr)
-        g_host->StopDictation(reason);
+        g_host->StopDictation(reason, sealed);
 }
 
 void CancelDictationFromHook(const wchar_t* reason)
@@ -420,12 +426,14 @@ CStringW CHostWindow::DescribeWindow(HWND window)
     return text;
 }
 
-void CHostWindow::StopDictation(const wchar_t* reason)
+void CHostWindow::StopDictation(const wchar_t* reason, bool sealed)
 {
     if (!active_)
         return;
 
     active_ = false;
+    if (sealed)
+        sealed_ = true;
     session_.Stop();
     // The hook stays armed while an answer is still on its way: ESC must be able
     // to cancel a phrase that has already been sent. Poll disarms it once the
@@ -454,6 +462,23 @@ void CHostWindow::DeliverReadyText()
     const HWND target = session_.Target();
     if (!session_.TakeReadyText(text, isError, error))
         return;
+
+    if (sealed_) {
+        // The user pressed a key and moved on (sent the message, switched
+        // field, edited): typing here would paste the old tail into the new
+        // place (and re-activate the window), so keep the text on the
+        // clipboard and say so. Errors and empty answers only go to the log.
+        if (!isError && !text.IsEmpty()) {
+            textins::CopyToClipboard(text);
+            ShowTrayBalloon(L"WinWhisper", CStringW(L"Хвост после остановки — в буфере обмена: ") +
+                                               text.Left(80));
+            util::Log(L"late answer after key stop, copied to clipboard: %s", text.GetString());
+        } else {
+            util::Log(L"late answer after key stop dropped: %s",
+                      isError ? error.GetString() : L"(пусто)");
+        }
+        return;
+    }
 
     if (isError) {
         OverlayModel model;
@@ -542,6 +567,7 @@ void CHostWindow::Poll()
         // Nothing is recording and nothing is left to recognise: the keyboard
         // belongs to the user again, including plain ESC.
         ArmHook(false);
+        sealed_ = false;
     }
 
     const SessionSnapshot snapshot = session_.Snapshot();
