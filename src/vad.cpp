@@ -1,4 +1,4 @@
-#include "vad.h"
+﻿#include "vad.h"
 
 #include <algorithm>
 #include <cmath>
@@ -55,10 +55,37 @@ void Vad::SetSampleRate(int rate)
     maxSegmentSamples_ = MsToSamples(cfg_.maxSegmentMs, rate);
     warmupTotal_ = MsToSamples(cfg_.warmupMs, rate);
 
-    frame_.resize(frameSamples_);
+    carry_.assign(frameSamples_, 0);
     prevFrame_.assign(frameSamples_, 0);
     periodScratch_.assign(frameSamples_ * 2, 0.0);
+    carryFill_ = 0;
     prevFrameCount_ = 0;
+    {
+        const double w0 = 2.0 * 3.14159265358979 * 50.0 / static_cast<double>(rate);
+        const double alpha = std::sin(w0) / (2.0 * 4.0);  // Q = 4, ~12 Hz wide
+        const double c = std::cos(w0);
+        const double a0 = 1.0 + alpha;
+        notchB0_ = 1.0 / a0;
+        notchB1_ = -2.0 * c / a0;
+        notchB2_ = 1.0 / a0;
+        notchA1_ = -2.0 * c / a0;
+        notchA2_ = (1.0 - alpha) / a0;
+        notchX1_ = notchX2_ = notchY1_ = notchY2_ = 0.0;
+    }
+    {
+        // 2nd-order Butterworth high-pass at 80 Hz: removes remaining low
+        // rumble/breath while keeping the voice band (harmonics > 150 Hz).
+        const double w0 = 2.0 * 3.14159265358979 * 80.0 / static_cast<double>(rate);
+        const double c = std::cos(w0);
+        const double alpha = std::sin(w0) / (2.0 * 0.7071067811865476);
+        const double a0 = 1.0 + alpha;
+        hpB0_ = (1.0 + c) / 2.0 / a0;
+        hpB1_ = -(1.0 + c) / a0;
+        hpB2_ = hpB0_;
+        hpA1_ = -2.0 * c / a0;
+        hpA2_ = (1.0 - alpha) / a0;
+        hpX1_ = hpX2_ = hpY1_ = hpY2_ = 0.0;
+    }
     pending_.reserve(std::max(pending_.capacity(), prerollSamples_ * 4));
 }
 
@@ -80,7 +107,11 @@ void Vad::Reset()
     onsetFrames_ = 0;
     loudRunFrames_ = 0;
     loudRunSamples_ = 0;
+    unvoicedRunSamples_ = 0;
+    carryFill_ = 0;
     prevFrameCount_ = 0;
+    notchX1_ = notchX2_ = notchY1_ = notchY2_ = 0.0;
+    hpX1_ = hpX2_ = hpY1_ = hpY2_ = 0.0;
     warmupSamples_ = warmupTotal_;
     // Start at the bottom and let the tracker climb when the room turns out
     // to be noisy. Starting at absFloorRms put the initial gate twice as high
@@ -91,24 +122,24 @@ void Vad::Reset()
     peakRms_ = 0.0;
 }
 
-void Vad::UpdateNoiseFloor(double rms, double zcr, bool inSpeech, double startGate)
+void Vad::UpdateNoiseFloor(double rms, bool periodic, bool inSpeech, double startGate)
 {
     // Track the room all the time. Down fast towards a quieter frame; creep up
-    // slowly for frames already close to the floor. Louder voiced frames are
-    // speech (or a sound that may open one) and must not raise the floor:
+    // slowly for frames already close to the floor. A periodic frame is voice
+    // (or a sound that may open an utterance) and must not raise the floor:
     // otherwise a quiet speaker who stays below the gate lifts the gate toward
     // their own voice until only a shout gets through.
-    // Broadband noise (high zero-crossing rate: fan, hiss, street) is not
-    // voice, though, and must raise the floor - otherwise a room that got
-    // noisier leaves stopGate below ambient noise, so pauses never close.
-    // During an utterance only broadband frames quieter than startGate (i.e.
-    // the pause itself) may raise the floor; loud sibilants stay out. The
-    // relative cap keeps a single loud blip from jumping the floor.
+    // Aperiodic sound (fan, hiss, breath, mains hum) is not voice, though, and
+    // must raise the floor - otherwise a room that got noisier leaves the
+    // gates below ambient noise and pauses never close, while steady noise
+    // keeps reopening phantom utterances. During an utterance only aperiodic
+    // frames quieter than startGate (i.e. the pause itself) may raise it.
+    // The relative cap keeps a single loud blip from jumping the floor.
     if (rms < noiseFloor_) {
         noiseFloor_ = noiseFloor_ * 0.80 + rms * 0.20;
     } else if (rms < noiseFloor_ * 1.5) {
         noiseFloor_ = noiseFloor_ * 0.995 + rms * 0.005;
-    } else if (zcr > cfg_.maxZcr && (!inSpeech || rms < startGate)) {
+    } else if (!periodic && (!inSpeech || rms < startGate)) {
         const double rate = inSpeech ? 0.10 : 0.02;
         const double capRate = inSpeech ? 0.10 : 0.05;
         double step = (rms - noiseFloor_) * rate;
@@ -120,12 +151,11 @@ void Vad::UpdateNoiseFloor(double rms, double zcr, bool inSpeech, double startGa
     noiseFloor_ = std::max(noiseFloor_, cfg_.absFloorRms * 0.5);
 }
 
-// Normalised autocorrelation peak over speech pitch lags, on a ~40 ms window
-// (previous frame + current frame). Voiced speech and synthetic test tones are
-// strongly periodic; cotton-filtered breath, low-passed rumble and rustle keep
-// a low ZCR (so ZCR calls them "voiced") but are aperiodic. This is what lets
-// a pause after a phrase close through low-frequency breathing noise instead
-// of waiting for the 20 s maxSegment cut.
+// Normalised autocorrelation peak over speech pitch lags on the previous +
+// current frame. Used ONLY to decide whether a low-ZCR frame inside an open
+// utterance is voice or low-frequency aperiodic noise (fan/breath through
+// cotton): onset stays purely energy/ZCR so quiet words still open. After the
+// 50 Hz notch + 80 Hz high-pass the mains harmonics are gone.
 double Vad::FramePeriodicity(const int16_t* samples, size_t count)
 {
     const size_t total = prevFrameCount_ + count;
@@ -149,9 +179,6 @@ double Vad::FramePeriodicity(const int16_t* samples, size_t count)
         return 0.0;
     const double mean = sum / static_cast<double>(total);
     double energy = 0.0;
-    // One-pole high-pass (~60 Hz) before the correlation: deep low-frequency
-    // rumble (fans, traffic, cotton-filtered breath) is otherwise smooth
-    // enough to correlate at short lags and look "periodic" like a voice.
     const double hpCoeff = std::exp(-2.0 * 3.14159265358979 * 60.0 /
                                     static_cast<double>(sampleRate_ > 0 ? sampleRate_ : 16000));
     double hpPrev = periodScratch_[0] - mean;
@@ -216,7 +243,7 @@ void Vad::CloseSegment(size_t keepFromTail)
     const size_t total = pending_.size();
 
     // Drop the pause after the utterance, but keep a short unvoiced tail
-    // (the "с"/"ш"/"ф" at the end of a quiet word) that sat right after the
+    // (the "СЃ"/"С€"/"С„" at the end of a quiet word) that sat right after the
     // last confirmed speech frame.
     size_t cut = lastConfirmedSpeechEnd_ + trailingTailSamples_;
     if (cut > total)
@@ -245,16 +272,35 @@ void Vad::CloseSegment(size_t keepFromTail)
     inSpeech_ = false;
     loudRunFrames_ = 0;
     loudRunSamples_ = 0;
+    unvoicedRunSamples_ = 0;
 }
 
 void Vad::Process(const int16_t* samples, size_t count)
 {
-    size_t offset = 0;
-    while (offset < count) {
-        const size_t take = std::min(count - offset, frameSamples_);
-        std::copy(samples + offset, samples + offset + take, frame_.begin());
-        ProcessFrame(frame_.data(), take);
-        offset += take;
+    // Filter the stream once here and buffer into fixed 20 ms frames. Callers
+    // feed arbitrary WASAPI/resampler block sizes (~10 ms); without this the
+    // detector's frame was 10 ms instead of the configured 20 ms, and debounce
+    // / confirmation windows silently halved.
+    for (size_t i = 0; i < count; ++i) {
+        const double x = samples[i] / 32768.0;
+        const double n = notchB0_ * x + notchB1_ * notchX1_ + notchB2_ * notchX2_ -
+                         notchA1_ * notchY1_ - notchA2_ * notchY2_;
+        notchX2_ = notchX1_;
+        notchX1_ = x;
+        notchY2_ = notchY1_;
+        notchY1_ = n;
+        const double h = hpB0_ * n + hpB1_ * hpX1_ + hpB2_ * hpX2_ -
+                         hpA1_ * hpY1_ - hpA2_ * hpY2_;
+        hpX2_ = hpX1_;
+        hpX1_ = n;
+        hpY2_ = hpY1_;
+        hpY1_ = h;
+        const long scaled = std::lround(std::max(-32768.0, std::min(32767.0, h * 32768.0)));
+        carry_[carryFill_++] = static_cast<int16_t>(scaled);
+        if (carryFill_ >= frameSamples_) {
+            carryFill_ = 0;
+            ProcessFrame(carry_.data(), frameSamples_);
+        }
     }
 }
 
@@ -263,8 +309,7 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
     const double rms = FrameRms(samples, count);
     const double zcr = FrameZcr(samples, count);
     const double periodic = FramePeriodicity(samples, count);
-    constexpr double kVoicePeriodicity = 0.50;
-    const bool voiced = zcr <= cfg_.maxZcr && periodic >= kVoicePeriodicity;
+    const bool voiced = zcr <= cfg_.maxZcr;
     peakRms_ = std::max(peakRms_, rms);
 
     // --- UI meter: fast attack, slow release, so the ring looks alive --------
@@ -275,7 +320,7 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
     if (!inSpeech_) {
         pending_.insert(pending_.end(), samples, samples + count);
         TrimPreRoll();
-        UpdateNoiseFloor(rms, zcr, false, 0.0);
+        UpdateNoiseFloor(rms, periodic >= 0.50, false, 0.0);
 
         // Right after the stream opens the buffers contain the device's pop.
         // Do not let it open an utterance and do not let it seed the floor:
@@ -295,19 +340,19 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
         // fricative-initial word is not lost to a single unlucky frame, but
         // only up to a little beyond the voiced limit: broadband noise jumps
         // further (ZCR near 0.5) and must be left to raise the floor instead
-        // of opening a phantom utterance. Three frames in a row are needed so
-        // neither a lone noise spike nor a short low-frequency rumble burst
-        // can open one.
+        // of opening a phantom utterance. Two fixed 20 ms frames (40 ms) are
+        // needed; quiet voiced vowels sit at 0.002-0.005 RMS after filtering.
         const bool aboveGate = rms > startGate;
         const bool loudUnvoiced = zcr <= cfg_.maxZcr * 1.25 && rms > startGate * 2.5;
         onsetFrames_ = (aboveGate && (voiced || loudUnvoiced)) ? onsetFrames_ + 1 : 0;
-        if (onsetFrames_ >= 3) {
+        if (onsetFrames_ >= 2) {
             inSpeech_ = true;
             speechSamples_ = 0;
             silenceRun_ = 0;
             onsetFrames_ = 0;
             loudRunFrames_ = 0;
             loudRunSamples_ = 0;
+            unvoicedRunSamples_ = 0;
             speechStart_ = pending_.size() > prerollSamples_
                               ? pending_.size() - prerollSamples_
                               : 0;
@@ -320,22 +365,44 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
     }
 
     // --- inside an utterance ------------------------------------------------
-    // Voiced frames do not raise the floor, so a voice can never lift its own
-    // gate. Ambient broadband noise in the pause still does, so stopGate keeps
-    // up with the room; blips shorter than kConfirmLoudFrames are ignored.
+    // Periodic frames (voiced vowels) continue speech. Aperiodic ones - even
+    // with a low ZCR, like fan noise or breath through cotton - only do so for
+    // ~300 ms: that keeps short unvoiced consonants (sibilants, /s/, /sh/)
+    // inside the phrase, while continuous background noise stops extending it
+    // and lets the pause close. Without the cap a quiet room (floor 0.0005)
+    // let breath-level noise hold the phrase open forever.
     pending_.insert(pending_.end(), samples, samples + count);
 
     const double startGate = std::max(noiseFloor_ * cfg_.startRatio, cfg_.absFloorRms);
-    UpdateNoiseFloor(rms, zcr, true, startGate);
     const double stopGate = std::max(noiseFloor_ * cfg_.stopRatio, cfg_.absFloorRms * 0.8);
-    // Continuation has to look like voice, not merely be louder than the
-    // stop gate. Breathing, cotton rustle and other room noise can easily
-    // stay above stopGate for a whole pause while a quiet room holds the floor
-    // at 0.002; counting that as speech kept the utterance open until the 20 s
-    // maxSegment cut. Periodic voiced frames (or really loud unvoiced ones)
-    // cancel a pause; aperiodic noise does not.
-    const bool speechLike = rms > stopGate && (voiced || rms > startGate * 4.0);
-    constexpr int kConfirmLoudFrames = 3;   // ~60 ms of loud frames means speech resumed
+    bool speechLike = false;
+    bool aperiodicCapped = false;
+    if (rms > stopGate) {
+        if (periodic >= 0.50) {
+            unvoicedRunSamples_ = 0;
+            speechLike = true;
+        } else {
+            const size_t maxAperiodic = MsToSamples(300.0, sampleRate_);
+            if (unvoicedRunSamples_ + count <= maxAperiodic) {
+                unvoicedRunSamples_ += count;
+                speechLike = true;
+            } else {
+                unvoicedRunSamples_ = maxAperiodic;
+                aperiodicCapped = true;
+            }
+        }
+    } else {
+        unvoicedRunSamples_ = 0;
+    }
+    // Once an aperiodic run is capped we have decided it is background noise,
+    // not voice: let the floor climb towards it (even while nominally inside
+    // the phrase) so the gates rise, the phrase closes and steady fan/breath
+    // noise cannot keep reopening phantom utterances every second.
+    if (aperiodicCapped)
+        UpdateNoiseFloor(rms, false, true, 1e9);
+    else
+        UpdateNoiseFloor(rms, periodic >= 0.50, true, startGate);
+    constexpr int kConfirmLoudFrames = 3;   // ~60 ms of speech cancels the pause
     if (speechLike) {
         ++loudRunFrames_;
         loudRunSamples_ += count;
@@ -365,7 +432,7 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
         silenceRun_ += count;
 
         // Remember at most ~200 ms of above-gate unvoiced tail right after the
-        // last confirmed speech frame (the final "с"/"ш"/"ф" of a word). Once a
+        // last confirmed speech frame (the final "СЃ"/"С€"/"С„" of a word). Once a
         // frame falls below stopGate the consonant is over; later pause noise
         // does not extend the tail.
         if (!trailingTailClosed_) {
@@ -397,14 +464,17 @@ void Vad::ProcessFrame(const int16_t* samples, size_t count)
         }
         const size_t keep = std::min(cut, prerollSamples_);
         pending_.assign(pending_.end() - static_cast<ptrdiff_t>(keep), pending_.end());
-        speechStart_ = 0;
+        // The kept tail is context for the next chunk, not text to emit again:
+        // starting after it avoids duplicating the words at the cut.
+        speechStart_ = keep;
         speechSamples_ = 0;
         silenceRun_ = 0;
-        lastConfirmedSpeechEnd_ = pending_.size();
+        lastConfirmedSpeechEnd_ = keep;
         trailingTailSamples_ = 0;
         trailingTailClosed_ = false;
         loudRunFrames_ = 0;
         loudRunSamples_ = 0;
+        unvoicedRunSamples_ = 0;
     }
 }
 

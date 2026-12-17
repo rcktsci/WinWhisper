@@ -490,7 +490,11 @@ bool LooksInvented(const CStringW& text, double seconds, const TranscriptResult&
 
     if (seconds >= 0.3) {
         const double perSecond = words / seconds;
-        if (perSecond > 3.5) {
+        // 5.5 is fine for long phrases (fast Russian with short prepositions),
+        // but on a short noisy fragment a hallucination has much higher density;
+        // keep the tighter 3.5 bound for segments under 1.5 s.
+        const double maxWordsPerSecond = seconds < 1.5 ? 3.5 : 5.5;
+        if (perSecond > maxWordsPerSecond) {
             if (reason != nullptr) {
                 reason->Format(L"%d слов за %.1f с — так не говорят", words, seconds);
             }

@@ -74,6 +74,13 @@ public:
     // including the case where no segment was ever produced.
     bool FinalizeIfDone();
 
+#ifdef _DEBUG
+    // Debug build only: the panel's visible lifetime records the whole 16 kHz
+    // microphone stream and every emitted segment into %APPDATA%\WinWhisper\debug.
+    void BeginDebugRecording();
+    void EndDebugRecording();
+#endif
+
 private:
     struct Job {
         uint64_t seq = 0;
@@ -94,6 +101,10 @@ private:
     void WorkerMain();
     void Enqueue(const std::vector<int16_t>& pcm);
     Settings SettingsCopy() const;
+#ifdef _DEBUG
+    void WriteDebugAudio(const std::vector<int16_t>& pcm);
+    void WriteDebugSegment(const std::vector<int16_t>& pcm);
+#endif
 
     AudioCapture capture_;
     Resampler resampler_;
@@ -121,4 +132,11 @@ private:
     std::atomic<float> level_{0.0f};
     std::atomic<bool> speaking_{false};
     std::atomic<bool> networkBusy_{false};
+#ifdef _DEBUG
+    std::mutex debugMutex_;
+    bool debugActive_ = false;
+    CStringW debugBase_;
+    std::vector<int16_t> debugFullPcm_;
+    std::vector<std::vector<int16_t>> debugSegments_;
+#endif
 };

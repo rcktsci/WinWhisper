@@ -53,6 +53,8 @@ public:
     std::function<void()> onClose;
     std::function<void()> onSettings;
     std::function<void()> onHelp;
+    std::function<void()> onShown;               // panel became visible
+    std::function<void()> onHidden;              // panel disappeared
     std::function<void(int x, int y)> onMoved;   // placed for the first time, or dragged
 
 protected:

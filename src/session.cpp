@@ -15,6 +15,33 @@ namespace {
 
 constexpr int kTargetSampleRate = 16000;
 constexpr size_t kMaxPromptChars = 400;
+
+#ifdef _DEBUG
+void WriteDebugWavHeader(FILE* file, uint64_t dataBytes)
+{
+    const uint32_t dataSize = static_cast<uint32_t>(std::min<uint64_t>(dataBytes, 0xFFFFFF00ull));
+    const uint32_t riffSize = 36 + dataSize;
+    const uint16_t tag = 1, channels = 1, blockAlign = 2, bits = 16;
+    const uint32_t rate = kTargetSampleRate;
+    const uint32_t byteRate = rate * blockAlign;
+    const uint32_t fmtSize = 16;
+    ::fseek(file, 0, SEEK_SET);
+    ::fwrite("RIFF", 1, 4, file);
+    ::fwrite(&riffSize, 4, 1, file);
+    ::fwrite("WAVE", 1, 4, file);
+    ::fwrite("fmt ", 1, 4, file);
+    ::fwrite(&fmtSize, 4, 1, file);
+    ::fwrite(&tag, 2, 1, file);
+    ::fwrite(&channels, 2, 1, file);
+    ::fwrite(&rate, 4, 1, file);
+    ::fwrite(&byteRate, 4, 1, file);
+    ::fwrite(&blockAlign, 2, 1, file);
+    ::fwrite(&bits, 2, 1, file);
+    ::fwrite("data", 1, 4, file);
+    ::fwrite(&dataSize, 4, 1, file);
+    ::fflush(file);
+}
+#endif
 // How much of the previous text is replayed as context. Kept small so the
 // glossary at the end of the prompt keeps its influence.
 constexpr size_t kContextChars = 200;
@@ -84,7 +111,9 @@ bool Session::Start(HWND target, CStringW* error)
         cfg.silenceMs = settings.silenceMs;
         cfg.minSpeechMs = settings.minSpeechMs;
         cfg.maxSegmentMs = settings.maxSegmentMs;
-        cfg.prerollMs = 300.0;
+        // Deeper silenceMs setting resolves pauses; wider pre-roll keeps the
+        // first syllable of a word that starts right at the pause boundary.
+        cfg.prerollMs = 500.0;
         cfg.startRatio = settings.thresholdRatio;
         cfg.stopRatio = std::max(1.1, settings.thresholdRatio * 0.55);
         return cfg;
@@ -198,6 +227,10 @@ void Session::OnAudio(const float* samples, size_t frames)
     if (pcm.empty())
         return;
 
+#ifdef _DEBUG
+    WriteDebugAudio(pcm);
+#endif
+
     vad_.Process(pcm.data(), pcm.size());
 
     level_.store(vad_.level());
@@ -217,8 +250,108 @@ void Session::OnAudio(const float* samples, size_t frames)
 void Session::OnSegment(std::vector<int16_t>&& pcm)
 {
     // Runs on the audio thread: hand the finished utterance to the uploader.
+#ifdef _DEBUG
+    WriteDebugSegment(pcm);
+#endif
     Enqueue(pcm);
 }
+
+#ifdef _DEBUG
+void Session::BeginDebugRecording()
+{
+    std::lock_guard<std::mutex> lock(debugMutex_);
+    if (debugActive_)
+        return;
+    const CStringW appData = util::EnsureAppDataDir();
+    if (appData.IsEmpty()) {
+        util::Log(L"[debug] каталог данных пуст — запись не начата");
+        return;
+    }
+    const CStringW dir = appData + L"\\debug";
+    ::CreateDirectoryW(dir.GetString(), nullptr);
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    debugBase_.Format(L"%s\\dictation-%04u%02u%02u-%02u%02u%02u%03u", dir.GetString(),
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                      st.wMilliseconds);
+    CStringW path = debugBase_ + L".wav";
+    int suffix = 0;
+    while (::GetFileAttributesW(path.GetString()) != INVALID_FILE_ATTRIBUTES) {
+        ++suffix;
+        debugBase_.Format(L"%s\\dictation-%04u%02u%02u-%02u%02u%02u%03u-%d", dir.GetString(),
+                          st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                          st.wMilliseconds, suffix);
+        path = debugBase_ + L".wav";
+    }
+    debugFullPcm_.clear();
+    debugFullPcm_.reserve(static_cast<size_t>(kTargetSampleRate) * 60);
+    debugSegments_.clear();
+    debugSegments_.reserve(32);
+    debugActive_ = true;
+    util::Log(L"[debug] запись сессии: %s", path.GetString());
+}
+
+void Session::EndDebugRecording()
+{
+    CStringW base;
+    std::vector<int16_t> full;
+    std::vector<std::vector<int16_t>> segments;
+    {
+        std::lock_guard<std::mutex> lock(debugMutex_);
+        if (!debugActive_)
+            return;
+        debugActive_ = false;
+        base = debugBase_;
+        full = std::move(debugFullPcm_);
+        segments = std::move(debugSegments_);
+        debugFullPcm_.clear();
+        debugSegments_.clear();
+        debugBase_.Empty();
+    }
+    auto writeWav = [](const CStringW& path, const std::vector<int16_t>& pcm) {
+        FILE* file = nullptr;
+        if (::_wfopen_s(&file, path.GetString(), L"wb") != 0 || file == nullptr) {
+            util::Log(L"[debug] не удалось сохранить: %s", path.GetString());
+            return false;
+        }
+        WriteDebugWavHeader(file, static_cast<uint64_t>(pcm.size()) * 2);
+        if (!pcm.empty())
+            ::fwrite(pcm.data(), sizeof(int16_t), pcm.size(), file);
+        ::fclose(file);
+        return true;
+    };
+    if (!writeWav(base + L".wav", full))
+        return;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        CStringW path;
+        path.Format(L"%s-seg-%02d.wav", base.GetString(), static_cast<int>(i + 1));
+        if (writeWav(path, segments[i])) {
+            util::Log(L"[debug] сегмент %02d: %.2f с -> %s", static_cast<int>(i + 1),
+                      segments[i].size() / static_cast<double>(kTargetSampleRate),
+                      path.GetString());
+        }
+    }
+    util::Log(L"[debug] запись сохранена: %s.wav (%.2f с, сегментов: %d)", base.GetString(),
+              full.size() / static_cast<double>(kTargetSampleRate),
+              static_cast<int>(segments.size()));
+}
+
+void Session::WriteDebugAudio(const std::vector<int16_t>& pcm)
+{
+    std::lock_guard<std::mutex> lock(debugMutex_);
+    if (!debugActive_ || pcm.empty())
+        return;
+    debugFullPcm_.insert(debugFullPcm_.end(), pcm.begin(), pcm.end());
+}
+
+void Session::WriteDebugSegment(const std::vector<int16_t>& pcm)
+{
+    std::lock_guard<std::mutex> lock(debugMutex_);
+    if (!debugActive_ || pcm.empty())
+        return;
+    debugSegments_.push_back(pcm);
+}
+#endif
 
 void Session::Enqueue(const std::vector<int16_t>& pcm)
 {
@@ -392,8 +525,13 @@ void Session::WorkerMain()
                 networkBusy_.store(false);
                 continue;
             }
-            if (stored.ok && !stored.text.IsEmpty())
+            if (stored.ok && !stored.text.IsEmpty() && seconds >= 1.7) {
+                // Short fragments (~1.2 s speech + 0.5 s pre-roll) are often
+                // Whisper guesses; feeding them back as context for the next
+                // segment turned one bad chunk into a chain of plausible-looking
+                // nonsense.
                 accumulatedText_ += util::WideToUtf8(stored.text) + " ";
+            }
             results_[job.seq] = std::move(stored);
         }
         networkBusy_.store(false);

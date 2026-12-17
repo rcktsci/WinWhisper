@@ -23,7 +23,11 @@ struct VadConfig {
 
     double startRatio = 3.0;    // speech starts above noiseFloor * startRatio
     double stopRatio = 1.6;     // ... and keeps going until below noiseFloor * stopRatio
-    double absFloorRms = 0.004; // ~ -48 dBFS; below this nothing counts as speech
+    // Speech is recorded at a low microphone gain: after the 50 Hz notch and
+    // 80 Hz high-pass, quiet voiced frames sit around 0.002-0.005 and room
+    // tone around 0.0003-0.0008. The old 0.004 floor put the opening gate at
+    // 0.006, above most quiet speech, so whole phrases were skipped.
+    double absFloorRms = 0.001; // ~ -60 dBFS; below this nothing counts as speech
     double maxZcr = 0.32;       // rejects clicks / keyboard noise at onset
     // Opening a WASAPI stream pops: the first buffers are broadband noise that
     // can open a phantom utterance before the user has said anything. During the
@@ -62,7 +66,7 @@ public:
 private:
     void ProcessFrame(const int16_t* samples, size_t count);
     double FramePeriodicity(const int16_t* samples, size_t count);
-    void UpdateNoiseFloor(double rms, double zcr, bool inSpeech, double startGate);
+    void UpdateNoiseFloor(double rms, bool periodic, bool inSpeech, double startGate);
     void Emit(std::vector<int16_t>&& segment);
     void CloseSegment(size_t keepSamplesFromTail);
     void TrimPreRoll();
@@ -79,11 +83,22 @@ private:
 
     SegmentSink sink_;
 
-    std::vector<int16_t> pending_;       // pre-roll + speech + trailing silence
-    std::vector<int16_t> frame_;
-    std::vector<int16_t> prevFrame_;     // previous frame, for a two-frame pitch window
+    std::vector<int16_t> pending_;       // filtered pre-roll + speech + tail
+    std::vector<int16_t> carry_;         // one fixed 20 ms frame being filled
+    std::vector<int16_t> prevFrame_;     // previous filtered frame for periodicity
     std::vector<double> periodScratch_;
+    size_t carryFill_ = 0;
     size_t prevFrameCount_ = 0;
+
+    // Analysis/upload filter: 50 Hz notch + 2nd-order 80 Hz high-pass. It runs
+    // on the real stream (microphone gain is low and the 50 Hz hum was louder
+    // than the voice); the untouched stream never reaches VAD or Whisper.
+    double notchB0_ = 1.0, notchB1_ = 0.0, notchB2_ = 0.0;
+    double notchA1_ = 0.0, notchA2_ = 0.0;
+    double notchX1_ = 0.0, notchX2_ = 0.0, notchY1_ = 0.0, notchY2_ = 0.0;
+    double hpB0_ = 1.0, hpB1_ = 0.0, hpB2_ = 0.0;
+    double hpA1_ = 0.0, hpA2_ = 0.0;
+    double hpX1_ = 0.0, hpX2_ = 0.0, hpY1_ = 0.0, hpY2_ = 0.0;
 
     size_t speechStart_ = 0;             // offset into pending_ where the utterance began
     size_t speechSamples_ = 0;           // confirmed speech length
@@ -99,4 +114,5 @@ private:
     int onsetFrames_ = 0;   // consecutive frames above the gate (onset debounce)
     int loudRunFrames_ = 0; // current consecutive above-stopGate run inside speech
     size_t loudRunSamples_ = 0;  // samples in that unconfirmed run
+    size_t unvoicedRunSamples_ = 0;  // consecutive aperiodic frames above stopGate
 };

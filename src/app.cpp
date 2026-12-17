@@ -218,6 +218,10 @@ bool CHostWindow::CreateAndInit()
     }
 
     overlay_.onClose = [this] { StopDictation(L"закрыто"); };
+#ifdef _DEBUG
+    overlay_.onShown = [this] { session_.BeginDebugRecording(); };
+    overlay_.onHidden = [this] { session_.EndDebugRecording(); };
+#endif
     overlay_.onSettings = [this] {
         StopDictation(L"настройки");
         OpenSettings();
@@ -382,6 +386,13 @@ void CHostWindow::StartDictation()
     model.state = OverlayState::Listening;
     model.status = L"Слушаю…";
     overlay_.Update(model);
+#ifdef _DEBUG
+    // Close any still-open recording of the previous session first so this
+    // session never appends to the previous file; Begin is idempotent, so the
+    // onShown callback below finds it already running.
+    session_.EndDebugRecording();
+    session_.BeginDebugRecording();
+#endif
     overlay_.ShowNear(target);
 
     active_ = true;
@@ -536,7 +547,7 @@ void CHostWindow::Poll()
     const SessionSnapshot snapshot = session_.Snapshot();
     const bool overlayVisible = overlay_.IsVisible();
 
-    if (overlayVisible && snapshot.phase != SessionPhase::Idle) {
+    if (overlayVisible && snapshot.phase != SessionPhase::Idle && errorTicks_ == 0) {
         OverlayModel model;
         if (!snapshot.error.IsEmpty()) {
             model.state = OverlayState::Error;
@@ -564,8 +575,12 @@ void CHostWindow::Poll()
 
     if (errorTicks_ > 0) {
         if (--errorTicks_ == 0) {
-            overlay_.Hide();
             errorTicks_ = 0;
+            // An error banner during an ongoing dictation (empty segment,
+            // network hiccup) must not hide the panel and leave the user with
+            // only a blue tray icon while recording continues.
+            if (!active_ && snapshot.phase == SessionPhase::Idle)
+                overlay_.Hide();
         }
     } else if (overlayVisible && snapshot.phase == SessionPhase::Idle && !active_) {
         overlay_.Hide();
@@ -1059,6 +1074,7 @@ int RunInject(const CStringW& path)
     cfg.maxSegmentMs = settings.maxSegmentMs;
     cfg.startRatio = settings.thresholdRatio;
     cfg.stopRatio = std::max(1.1, settings.thresholdRatio * 0.55);
+    cfg.prerollMs = 500.0;   // same as the live path
 
     Vad vad;
     vad.Configure(cfg);
@@ -1158,7 +1174,8 @@ int RunInject(const CStringW& path)
                  result.avgLogprob, text.GetString());
         else
             emit(L"[%d] %.2f s -> %s", static_cast<int>(i), seconds, text.GetString());
-        accumulated += util::WideToUtf8(text) + " ";
+        if (seconds >= 1.7)
+            accumulated += util::WideToUtf8(text) + " ";   // same threshold as live
     }
 
     emit(L"report        : %s", reportPath.GetString());
@@ -1336,7 +1353,7 @@ int RunSelfTest()
         cfg.maxSegmentMs = 20000;
         cfg.startRatio = 3.0;
         cfg.stopRatio = 1.6;
-        cfg.absFloorRms = 0.004;
+        cfg.absFloorRms = 0.001;
         cfg.prerollMs = 300;
 
         const size_t total = static_cast<size_t>(7.0 * rate);
@@ -1408,21 +1425,19 @@ int RunSelfTest()
                                                             static_cast<int>(std::lround(v * 32768.0)))));
             }
         }
-        // Cotton-filtered breathing/low-passed rumble (0.010 from 5.95 s): ZCR
-        // is as low as a voice, but it is aperiodic. Without the periodicity
-        // check it was taken for resumed speech and the phrase never closed.
+        // 50 Hz mains hum (0.010 from 5.95 s): in the field recording it was the
+        // loudest thing in every pause and was accepted at short lags as voice.
+        // The notch removes it before both VAD and upload; the same stream goes
+        // to Whisper, no raw hum.
         {
             const size_t start = static_cast<size_t>(5.95 * rate);
             const size_t end = std::min(total, static_cast<size_t>(6.9 * rate));
-            uint32_t rumbleState = 271828u;
-            double lp = 0.0;
             for (size_t i = start; i < end; ++i) {
-                rumbleState = rumbleState * 1664525u + 1013904223u;
-                const double u = static_cast<double>(rumbleState >> 8) / 16777216.0 - 0.5;
-                lp = lp * 0.95 + u * 0.01081;  // one-pole low-pass, RMS 0.010
+                const double t = static_cast<double>(i) / rate;
+                const double hum = 0.01414 * std::sin(2.0 * 3.14159265358979 * 50.0 * t);  // RMS 0.010
                 pcm[i] = static_cast<int16_t>(
                     std::max(-32768, std::min(32767, static_cast<int>(pcm[i]) +
-                                                            static_cast<int>(std::lround(lp * 32768.0)))));
+                                                            static_cast<int>(std::lround(hum * 32768.0)))));
             }
         }
 
@@ -1448,9 +1463,100 @@ int RunSelfTest()
         vad.Flush();
         const double lastSeconds = lastSegmentSize / static_cast<double>(rate);
         emit(L"vad quiet     : %d segment(s), floor max %.4f, pause closed=%d, "
-             L"last %.2f s (expected 2, <= 0.0030, 1, >= 1.35 s)",
+             L"last %.2f s (expected 2, <= 0.0070, 1, >= 1.35 s)",
              static_cast<int>(segments), maxFloor, closedByPause ? 1 : 0, lastSeconds);
-        if (segments != 2 || maxFloor > 0.0030 || !closedByPause || lastSeconds < 1.35)
+        // The floor may rise toward steady background (that is what stops
+        // phantom utterances), but never to the level of the soft speech.
+        if (segments != 2 || maxFloor > 0.0070 || !closedByPause || lastSeconds < 1.35)
+            ++failures;
+    }
+
+    // --- low-frequency aperiodic noise in the pause -------------------------
+    // A fan or breath through cotton has a low ZCR like a voice but is not
+    // periodic; a ZCR-only check cuts the quiet voice itself, a check without
+    // periodicity keeps the phrase open through the whole noise. Room noise
+    // 0.002, a 2 s phrase, 4 s of 150 Hz low-pass noise (RMS 0.0095), then a
+    // second phrase inside the noise.
+    {
+        const int rate = 16000;
+        VadConfig cfg;
+        cfg.silenceMs = 500;
+        cfg.minSpeechMs = 250;
+        cfg.maxSegmentMs = 20000;
+        cfg.startRatio = 3.0;
+        cfg.stopRatio = 1.6;
+        cfg.absFloorRms = 0.001;
+        cfg.prerollMs = 500;
+
+        const size_t total = static_cast<size_t>(7.4 * rate);
+        std::vector<int16_t> pcm(total, 0);
+        uint32_t noiseState = 99u;
+        for (size_t i = 0; i < total; ++i) {
+            noiseState = noiseState * 1664525u + 1013904223u;
+            const double v = (static_cast<double>(noiseState >> 8) / 16777216.0 - 0.5) * 0.006928;  // RMS 0.002
+            pcm[i] = static_cast<int16_t>(std::lround(v * 32768.0));
+        }
+        // First phrase 2 s, second 1 s: the long one must survive the noise
+        // that follows it, the short one must still come back after the noise.
+        for (double t0 : {0.3, 4.0}) {
+            const size_t start = static_cast<size_t>(t0 * rate);
+            const size_t count = static_cast<size_t>((t0 < 1.0 ? 2.0 : 1.0) * rate);
+            for (size_t i = 0; i < count && start + i < total; ++i) {
+                const double t = static_cast<double>(i) / rate;
+                const double v = 0.01414 * std::sin(2.0 * 3.14159265358979 * 180.0 * t);  // RMS 0.010
+                pcm[start + i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[start + i]) +
+                                                            static_cast<int>(std::lround(v * 32768.0)))));
+            }
+        }
+        {
+            // One-pole low-pass 150 Hz (y = a*y + (1-a)*x), output RMS 0.0095:
+            // true low-frequency aperiodic noise with a voice-like low ZCR.
+            const size_t start = static_cast<size_t>(2.4 * rate);
+            const size_t end = static_cast<size_t>(6.4 * rate);
+            uint32_t lpState = 31415u;
+            double lp = 0.0;
+            const double coeff = std::exp(-2.0 * 3.14159265358979 * 150.0 / rate);
+            const double gain = std::sqrt((1.0 / 12.0) * (1.0 - coeff) / (1.0 + coeff));
+            const double amp = 0.0095 / gain;
+            for (size_t i = start; i < end; ++i) {
+                lpState = lpState * 1664525u + 1013904223u;
+                const double u = (static_cast<double>(lpState >> 8) / 16777216.0 - 0.5) * amp;
+                lp = coeff * lp + (1.0 - coeff) * u;
+                pcm[i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[i]) +
+                                                            static_cast<int>(std::lround(lp * 32768.0)))));
+            }
+        }
+
+        Vad vad;
+        vad.Configure(cfg);
+        vad.SetSampleRate(rate);
+        vad.Reset();
+        size_t segments = 0;
+        size_t firstSegment = 0;
+        vad.SetSegmentSink([&](std::vector<int16_t>&& segment) {
+            if (!segment.empty()) {
+                ++segments;
+                if (firstSegment == 0)
+                    firstSegment = segment.size();
+            }
+        });
+        for (size_t off = 0; off < pcm.size(); off += 320) {
+            const size_t take = std::min<size_t>(320, pcm.size() - off);
+            vad.Process(pcm.data() + off, take);
+        }
+        const bool closedByPause = !vad.speaking();
+        vad.Flush();
+        // The point is that the 2 s phrase is not extended by the aperiodic
+        // noise that follows: a ZCR-only check cuts the phrase at ~1.3 s
+        // (the quiet voice itself stops counting as speech), a check without
+        // periodicity keeps it open for the whole noise (~6 s).
+        const double firstSeconds = firstSegment / static_cast<double>(rate);
+        emit(L"vad low noise : %d segment(s), first %.2f s, pause closed=%d "
+             L"(expected 1, 2.0-3.5 s, 1)",
+             static_cast<int>(segments), firstSeconds, closedByPause ? 1 : 0);
+        if (segments < 1 || firstSeconds < 2.0 || firstSeconds > 3.5 || !closedByPause)
             ++failures;
     }
 

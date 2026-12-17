@@ -384,6 +384,7 @@ void OverlayWindow::ShowNear(HWND target)
     if (GetSafeHwnd() == nullptr && !Create())
         return;
 
+    const bool wasVisible = IsVisible();
     BuildMetrics();
     ApplyRegion();
 
@@ -401,12 +402,17 @@ void OverlayWindow::ShowNear(HWND target)
             onMoved(stickyX_, stickyY_);
     }
     Invalidate();
+    if (!wasVisible && onShown)
+        onShown();
 }
 
 void OverlayWindow::Hide()
 {
-    if (GetSafeHwnd() != nullptr && ::IsWindowVisible(GetSafeHwnd()))
+    if (GetSafeHwnd() != nullptr && ::IsWindowVisible(GetSafeHwnd())) {
         ::ShowWindow(GetSafeHwnd(), SW_HIDE);
+        if (onHidden)
+            onHidden();
+    }
 }
 
 void OverlayWindow::Update(const OverlayModel& model)
