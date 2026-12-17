@@ -61,6 +61,7 @@ public:
 
 private:
     void ProcessFrame(const int16_t* samples, size_t count);
+    double FramePeriodicity(const int16_t* samples, size_t count);
     void UpdateNoiseFloor(double rms, double zcr, bool inSpeech, double startGate);
     void Emit(std::vector<int16_t>&& segment);
     void CloseSegment(size_t keepSamplesFromTail);
@@ -80,10 +81,16 @@ private:
 
     std::vector<int16_t> pending_;       // pre-roll + speech + trailing silence
     std::vector<int16_t> frame_;
+    std::vector<int16_t> prevFrame_;     // previous frame, for a two-frame pitch window
+    std::vector<double> periodScratch_;
+    size_t prevFrameCount_ = 0;
 
     size_t speechStart_ = 0;             // offset into pending_ where the utterance began
     size_t speechSamples_ = 0;           // confirmed speech length
     size_t silenceRun_ = 0;              // trailing silence
+    size_t lastConfirmedSpeechEnd_ = 0;  // pending_ offset after the last confirmed speech frame
+    size_t trailingTailSamples_ = 0;     // short unvoiced tail kept after that frame
+    bool trailingTailClosed_ = false;
     bool inSpeech_ = false;
 
     double noiseFloor_ = 0.002;

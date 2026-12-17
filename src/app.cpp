@@ -1378,9 +1378,10 @@ int RunSelfTest()
             }
         }
         // 3 s of continuous soft speech (RMS 0.010) with no gaps to the room,
-        // then the pause, then a second 1 s phrase. A floor that listens to all
-        // frames (instead of only near-floor ones) climbs to the voice during
-        // the first phrase and swallows everything after it.
+        // then the pause with blips and broadband breathing, then a second 1 s
+        // phrase. A floor that listens to all frames (instead of only near-floor
+        // ones) climbs to the voice during the first phrase and swallows
+        // everything after it.
         for (double t0 : {0.3, 4.6}) {
             const double seconds = t0 < 1.0 ? 3.0 : 1.0;
             const size_t start = static_cast<size_t>(t0 * rate);
@@ -1393,15 +1394,49 @@ int RunSelfTest()
                                                             static_cast<int>(std::lround(v * 32768.0)))));
             }
         }
+        // A quiet trailing "/s/" (0.15 s broadband at 0.010) right after the
+        // second phrase must stay in the segment, not get trimmed as pause.
+        {
+            const size_t start = static_cast<size_t>(5.6 * rate);
+            const size_t count = static_cast<size_t>(0.15 * rate);
+            uint32_t tailState = 31337u;
+            for (size_t i = 0; i < count && start + i < total; ++i) {
+                tailState = tailState * 1664525u + 1013904223u;
+                const double v = (static_cast<double>(tailState >> 8) / 16777216.0 - 0.5) * 0.03464;  // RMS 0.010
+                pcm[start + i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[start + i]) +
+                                                            static_cast<int>(std::lround(v * 32768.0)))));
+            }
+        }
+        // Cotton-filtered breathing/low-passed rumble (0.010 from 5.95 s): ZCR
+        // is as low as a voice, but it is aperiodic. Without the periodicity
+        // check it was taken for resumed speech and the phrase never closed.
+        {
+            const size_t start = static_cast<size_t>(5.95 * rate);
+            const size_t end = std::min(total, static_cast<size_t>(6.9 * rate));
+            uint32_t rumbleState = 271828u;
+            double lp = 0.0;
+            for (size_t i = start; i < end; ++i) {
+                rumbleState = rumbleState * 1664525u + 1013904223u;
+                const double u = static_cast<double>(rumbleState >> 8) / 16777216.0 - 0.5;
+                lp = lp * 0.95 + u * 0.01081;  // one-pole low-pass, RMS 0.010
+                pcm[i] = static_cast<int16_t>(
+                    std::max(-32768, std::min(32767, static_cast<int>(pcm[i]) +
+                                                            static_cast<int>(std::lround(lp * 32768.0)))));
+            }
+        }
 
         Vad vad;
         vad.Configure(cfg);
         vad.SetSampleRate(rate);
         vad.Reset();
         size_t segments = 0;
+        size_t lastSegmentSize = 0;
         vad.SetSegmentSink([&](std::vector<int16_t>&& segment) {
-            if (!segment.empty())
+            if (!segment.empty()) {
                 ++segments;
+                lastSegmentSize = segment.size();
+            }
         });
         double maxFloor = 0.0;
         for (size_t off = 0; off < pcm.size(); off += 320) {
@@ -1411,10 +1446,11 @@ int RunSelfTest()
         }
         const bool closedByPause = !vad.speaking();
         vad.Flush();
-        emit(L"vad quiet     : %d segment(s), floor max %.4f, pause closed=%d "
-             L"(expected 2, <= 0.0030, 1)",
-             static_cast<int>(segments), maxFloor, closedByPause ? 1 : 0);
-        if (segments != 2 || maxFloor > 0.0030 || !closedByPause)
+        const double lastSeconds = lastSegmentSize / static_cast<double>(rate);
+        emit(L"vad quiet     : %d segment(s), floor max %.4f, pause closed=%d, "
+             L"last %.2f s (expected 2, <= 0.0030, 1, >= 1.35 s)",
+             static_cast<int>(segments), maxFloor, closedByPause ? 1 : 0, lastSeconds);
+        if (segments != 2 || maxFloor > 0.0030 || !closedByPause || lastSeconds < 1.35)
             ++failures;
     }
 
