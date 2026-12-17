@@ -17,6 +17,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # теги и история нужны для заметок к релизу
 
       - name: Проверка на секреты
         shell: pwsh
@@ -73,4 +75,17 @@ jobs:
         run: |
           $exe = 'x64\Release\WinWhisper.exe'
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag $exe --title "WinWhisper $tag" --generate-notes
+          # --generate-notes на прямых push-коммитах без PR даёт почти пустую
+          # заметку. Собираем её из сообщений коммитов между предыдущим тегом
+          # и этим: заголовок и тело нашего формата коммитов и есть описание.
+          $prev = (git describe --tags --abbrev=0 "$tag^" 2>$null)
+          if ($LASTEXITCODE -eq 0 -and $prev) {
+            $range = "$prev..$tag"
+            $tail = "`n**Full changelog:** https://github.com/$env:GITHUB_REPOSITORY/compare/$prev...$tag"
+          } else {
+            $range = $tag
+            $tail = ''
+          }
+          $log = git log $range --pretty=format:'- %s%n%n%b' --reverse
+          "## Changes`n`n$log`n$tail" | Set-Content release-notes.md -Encoding utf8
+          gh release create $tag $exe --title "WinWhisper $tag" --notes-file release-notes.md
